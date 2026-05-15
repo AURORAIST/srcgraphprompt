@@ -82,7 +82,7 @@ parser.add_argument(
 parser.add_argument('--downstream_task', type=str, default='node', help='node or graph')
 parser.add_argument('--gpu', type=int, default=0, help='gpu')
 parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'cuda'], help='execution device')
-parser.add_argument('--pretrain_method', type=str, default="GRAPHCL", help='SAMGPT, USP, GRAPHCL, LP, or splitLP')
+parser.add_argument('--pretrain_method', type=str, default="GRAPHCL", choices=['GRAPHCL', 'USP', 'LP', 'splitLP'], help='pretraining method: USP, GRAPHCL, LP, or splitLP')
 parser.add_argument('--source_domains', nargs='+', type=str, default=None, help='alias of pretrain_datasets for minimal USP/SAMGPT runs')
 parser.add_argument('--target_domain', type=str, default=None, help='alias of dataset for minimal USP/SAMGPT runs')
 parser.add_argument('--shots', nargs='+', type=int, default=None, help='few-shot values for USP; SAMGPT uses max(shots) via shot_num')
@@ -136,7 +136,7 @@ parser.add_argument(
     help='negative sampling exclusion scope',
 )
 parser.add_argument('--neg_refresh_interval', type=int, default=5, help='epochs between negative index refresh')
-parser.add_argument('--use_structure_token', type=str, default='True', help='whether USP-SAM uses SAMGPT structure token')
+parser.add_argument('--use_structure_token', type=str, default='True', help='whether USP-SAM uses structure prompt layers')
 parser.add_argument('--usp_epochs', type=int, default=20, help='minimal USP-SAM pretraining epochs')
 parser.add_argument('--usp_down_epochs', type=int, default=100, help='minimal USP-SAM downstream adaptation epochs')
 parser.add_argument(
@@ -149,7 +149,7 @@ parser.add_argument(
 parser.add_argument('--epochs', type=int, default=10000, help='SAMGPT pretraining epochs; default preserves original behavior')
 parser.add_argument('--num_splits', type=int, default=100, help='few-shot splits to evaluate; default preserves original SAMGPT behavior')
 parser.add_argument('--split_start', type=int, default=0, help='first few-shot split id')
-parser.add_argument('--align_type', type=str, default='none', choices=['none', 'placeholder_structural_role', 'samgpt_structure_token'])
+parser.add_argument('--align_type', type=str, default='none', choices=['none', 'placeholder_structural_role'])
 parser.add_argument('--structure_bucket', type=str, default='mixed', choices=['degree', 'clustering', 'ego_size', 'mixed'])
 parser.add_argument('--sanity_calibration', type=str, default='False', help='run small sanity calibration table and exit')
 parser.add_argument('--sanity_version', type=str, default='v2', choices=['v2', 'v3'], help='sanity calibration version')
@@ -226,8 +226,7 @@ if args.neg_refresh_interval < 1:
     args.neg_refresh_interval = 1
 if args.usp_lambda_align is None:
     args.usp_lambda_align = args.alpha
-if args.pretrain_method == 'SAMGPT':
-    args.pretrain_method = 'GRAPHCL'
+# Note: legacy 'SAMGPT' alias removed — use 'GRAPHCL' instead when needed.
 
 import warnings
 
@@ -1162,8 +1161,6 @@ def run_usp_minimal(args, parent_directory, current_dir, sparse=True):
                 align_loss = torch.tensor(0.0, device=device)
                 if args.align_type == 'placeholder_structural_role':
                     align_loss = structural_alignment_loss(all_g, domain_ids, role_buckets, temperature=args.usp_temperature)
-                elif args.align_type == 'samgpt_structure_token':
-                    raise NotImplementedError('samgpt_structure_token alignment is not wired in the minimal loop yet.')
                 batch_total_loss = batch_total_loss + args.usp_lambda_ns * loss_ns + args.usp_lambda_align * align_loss
             _sync_if_cuda(device)
             batch_loss_time = time.time() - loss_start
@@ -1784,6 +1781,7 @@ def run_sanity_calibration(args, parent_directory, sparse=True):
                         msk=None,
                         samp_bias1=None,
                         samp_bias2=None,
+                        aug_type=aug_type,
                     )
                 )
                 loss = sam_model.loss(logits, lbl)
@@ -2550,6 +2548,7 @@ def run_formal_batch1(args, parent_directory, sparse=True):
                         msk=None,
                         samp_bias1=None,
                         samp_bias2=None,
+                        aug_type=aug_type,
                     )
                 )
                 loss = model.loss(logits, lbl)
@@ -3175,7 +3174,7 @@ except:
                     rebuild_aug_cache = cached_aug_feature[0].shape[-1] != unify_dim
 
                 if rebuild_aug_cache:
-                    aug_feature, aug_adj, lbl = aug.build_aug(adj, feature, sparse, drop_percent)
+                    aug_feature, aug_adj, lbl = aug.build_aug(adj, feature, sparse, drop_percent, aug_type=aug_type)
                     torch.save(aug_feature, f'{cache_dir}/{pretrain_dataset_name}_aug_feature.pt')
                     torch.save(aug_adj, f'{cache_dir}/{pretrain_dataset_name}_aug_adj.pt')
                     torch.save(lbl, f'{cache_dir}/{pretrain_dataset_name}_lbl.pt')
@@ -3244,7 +3243,7 @@ except:
 
         # GRAPHCL: 传入 (aug_features, aug_adjs, lbls)
         if args.pretrain_method == 'GRAPHCL':
-            loss = model(aug_features, aug_adjs, sparse, None, None, None, lbls, None)
+            loss = model(aug_features, aug_adjs, sparse, None, None, None, lbls, None, aug_type=aug_type)
 
         # LP / splitLP: 传入负采样 samples
         if args.pretrain_method == 'LP' or args.pretrain_method == 'splitLP':
@@ -3561,7 +3560,7 @@ for downstreamlr in downstreamlrlist:
                 'negative_fallback_reason': None,
                 'negative_sampling_effective': None,
                 'use_structure_token': args.ablation_pre in {'all', 'st'},
-                'align_type': 'samgpt_structure_token' if args.ablation_pre in {'all', 'st'} else 'none',
+                'align_type': 'none',
                 'L_ns_final_epoch_mean': None,
                 'L_ss_final_epoch_mean': None,
                 'L_align_final_epoch_mean': None,
