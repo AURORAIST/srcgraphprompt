@@ -149,7 +149,7 @@ class composedNet(nn.Module):
         super(composedNet, self).__init__()
         # self.texttoken = torch.cat(texttokens,dim=0)
         self.length = length
-        self.prompt = weighted_prompt(length).cuda()
+        self.prompt = weighted_prompt(length)
 
     def forward(self, paras):
         # print(seq.shape)

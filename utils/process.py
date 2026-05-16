@@ -24,29 +24,31 @@ from sklearn import manifold
 # ------------------------------------------------------------
 
 
-def find_2hop_neighbors_sp(adj, node):
+def find_2hop_neighbors_sp(adj, node, max_neighbors=None):
     """在稀疏邻接（scipy sparse）上采样 1-hop 和 2-hop 邻居。
 
     实现细节：
     - 通过 `adj.getrow(node).todense()` 获取某节点的邻接行（dense），然后线性扫描非零项。
-    - 对 1-hop 邻居数量做上限截断（最多 4 个）。
-    - 对每个 1-hop 邻居，再采样最多 2 个二跳邻居。
+    - 当 `max_neighbors` 为 None 时，保留旧实现的保守采样上限。
+    - 当 `max_neighbors` 提供时，允许更大的 1-hop / 2-hop 邻域，再由上层做总数截断。
 
     Args:
         adj: scipy.sparse 邻接矩阵（支持 getrow），形状 [N, N]
         node: 目标节点 id
 
     Returns:
-        neighbors: 1-hop 邻居列表（长度 <=4）
-        neighbors_2hop: 2-hop 邻居列表（长度 <= 4*2）
+        neighbors: 1-hop 邻居列表
+        neighbors_2hop: 2-hop 邻居列表
     """
+    one_hop_cap = 4 if max_neighbors is None else max(0, max_neighbors - 1)
+    two_hop_cap = 2 if max_neighbors is None else max(0, max_neighbors - 1)
     # print(adj.getrow(node))
     # print(adj.getrow(node).todense().A)
     nodeadj = adj.getrow(node).todense().A[0]
     neighbors = []
     # print(type(adj))
     for i in range(len(nodeadj)):
-        if len(neighbors) >= 4:
+        if len(neighbors) >= one_hop_cap:
             break
         # print('i',i)
         # print('node',node)
@@ -59,7 +61,7 @@ def find_2hop_neighbors_sp(adj, node):
         cnt = 0
         nodeadj = adj.getrow(i).todense().A[0]
         for j in range(len(nodeadj)):
-            if cnt >= 2:
+            if cnt >= two_hop_cap:
                 break
             if nodeadj[j] != 0 and j != i:
                 neighbors_2hop.append(j)
@@ -79,12 +81,10 @@ def sp_adj(adj, node1, node2):
             break
 
 
-def find_2hop_neighbors(adj, node):
+def find_2hop_neighbors(adj, node, max_neighbors=None):
     """在 dense 邻接（如 torch/numpy 2D 数组）上采样 1-hop 和 2-hop 邻居。
 
-    与 find_2hop_neighbors_sp 类似，但阈值不同：
-    - 1-hop 最多 10 个
-    - 每个 1-hop 的 2-hop 最多 4 个
+    与 find_2hop_neighbors_sp 类似，但在 `max_neighbors is None` 时保留旧实现的保守上限。
 
     Args:
         adj: dense 邻接矩阵（支持 adj[node][i] 访问），形状 [N,N]
@@ -94,10 +94,12 @@ def find_2hop_neighbors(adj, node):
         neighbors: 1-hop 邻居
         neighbors_2hop: 2-hop 邻居
     """
+    one_hop_cap = 10 if max_neighbors is None else max(0, max_neighbors - 1)
+    two_hop_cap = 4 if max_neighbors is None else max(0, max_neighbors - 1)
     neighbors = []
     # print(type(adj))
     for i in range(len(adj[node])):
-        if len(neighbors) >= 10:
+        if len(neighbors) >= one_hop_cap:
             break
         # print('i',i)
         # print('node',node)
@@ -109,12 +111,31 @@ def find_2hop_neighbors(adj, node):
     for i in neighbors:
         cnt = 0
         for j in range(len(adj[i])):
-            if cnt >= 4:
+            if cnt >= two_hop_cap:
                 break
             if adj[i][j] != 0 and j != i:
                 neighbors_2hop.append(j)
                 cnt += 1
     return neighbors, neighbors_2hop
+
+
+def _unique_preserve_order(nodes):
+    seen = set()
+    unique_nodes = []
+    for node in nodes:
+        if node in seen:
+            continue
+        seen.add(node)
+        unique_nodes.append(node)
+    return unique_nodes
+
+
+def _neighbors_for_node(adj, node, sparse=True):
+    if sparse:
+        row = adj.getrow(node).tocoo()
+        return [int(col) for col in row.col if int(col) != int(node)]
+    row = adj[node]
+    return [int(i) for i in range(len(row)) if row[i] != 0 and i != node]
 
 
 def build_subgraph(adj, idx_train, sparse=True, subgraph_hop=2, max_neighbors=None):
@@ -134,32 +155,34 @@ def build_subgraph(adj, idx_train, sparse=True, subgraph_hop=2, max_neighbors=No
     Returns:
         dict(idx=Tensor, batch=Tensor)
     """
-    neighborslist = [[] for x in range(idx_train.shape[0])]
-    neighbors_2hoplist = [[] for x in range(idx_train.shape[0])]
     mainindex = [[] for x in range(idx_train.shape[0])]
     mainlist = [[] for x in range(idx_train.shape[0])]
 
     idx_train_list = idx_train.tolist()
     for x in range(idx_train.shape[0]):
-        if sparse:
-            neighborslist[x], neighbors_2hoplist[x] = find_2hop_neighbors_sp(adj, idx_train[x])
-        else:
-            neighborslist[x], neighbors_2hoplist[x] = find_2hop_neighbors(adj, idx_train[x])
+        center = idx_train_list[x]
+        cur_nodes = [center]
+        visited = {center}
+        frontier = [center]
 
-        if subgraph_hop <= 1:
-            cur_nodes = [idx_train_list[x]] + neighborslist[x]
-        else:
-            cur_nodes = [idx_train_list[x]] + neighborslist[x] + neighbors_2hoplist[x]
-
-        if max_neighbors is not None and len(cur_nodes) > max_neighbors:
-            center = [idx_train_list[x]]
-            one_hop = neighborslist[x]
-            two_hop = neighbors_2hoplist[x]
-            remaining = max_neighbors - 1
-            keep_one = one_hop[:max(0, remaining)]
-            remaining -= len(keep_one)
-            keep_two = two_hop[:max(0, remaining)] if remaining > 0 else []
-            cur_nodes = center + keep_one + keep_two
+        for _ in range(max(0, subgraph_hop)):
+            next_frontier = []
+            for node in frontier:
+                for neighbor in _neighbors_for_node(adj, node, sparse=sparse):
+                    if neighbor in visited:
+                        continue
+                    visited.add(neighbor)
+                    cur_nodes.append(neighbor)
+                    next_frontier.append(neighbor)
+                    if max_neighbors is not None and len(cur_nodes) >= max_neighbors:
+                        break
+                if max_neighbors is not None and len(cur_nodes) >= max_neighbors:
+                    break
+            if max_neighbors is not None and len(cur_nodes) >= max_neighbors:
+                break
+            if not next_frontier:
+                break
+            frontier = next_frontier
 
         # 子图节点集合：中心节点 + 1-hop + 2-hop
         mainlist[x] = cur_nodes
@@ -167,8 +190,6 @@ def build_subgraph(adj, idx_train, sparse=True, subgraph_hop=2, max_neighbors=No
         mainindex[x] = [x] * len(mainlist[x])
 
     # 展平为一维列表
-    neighborslist = sum(neighborslist, [])
-    neighbors_2hoplist = sum(neighbors_2hoplist, [])
     mainlist = sum(mainlist, [])
     mainindex = sum(mainindex, [])
 

@@ -39,6 +39,11 @@ class GatLayers(torch.nn.Module):
         if prompt_layers:
             assert len(prompt_layers) == self.num_layers_num
 
+        if sparse and not adj.is_sparse:
+            raise ValueError("GatLayers.forward expected a sparse adjacency when sparse=True.")
+        if not sparse and adj.is_sparse:
+            adj = adj.to_dense()
+
         for i in range(self.num_layers_num):
             input=(graph_output,adj)
             if i:

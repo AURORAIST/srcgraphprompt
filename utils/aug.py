@@ -203,7 +203,7 @@ def delete_row_col(input_matrix, drop_list, only_row=False):
 from utils import process
 
 
-def build_aug(adj, feature, sparse, drop_percent):
+def build_aug(adj, feature, sparse, drop_percent, aug_type='edge'):
     """构造两份图增强视图（主要是 edge perturbation），并生成对比学习所需标签。
 
     Args:
@@ -229,14 +229,24 @@ def build_aug(adj, feature, sparse, drop_percent):
             - 前 N 个为 1（正样本）
             - 后 N 个为 0（负样本）
     """
-    # 两份独立的随机边增强
-    aug_adj1edge = aug_random_edge(adj, drop_percent=drop_percent)  # random drop edges
-    aug_adj2edge = aug_random_edge(adj, drop_percent=drop_percent)
-
-    # 加自环并做归一化（通常是 D^{-1/2}(A+I)D^{-1/2}）
-    aug_adj1edge = process.normalize_adj(aug_adj1edge + sp.eye(aug_adj1edge.shape[0]))
-    aug_adj2edge = process.normalize_adj(aug_adj2edge + sp.eye(aug_adj2edge.shape[0]))
     adj = process.normalize_adj(adj + sp.eye(adj.shape[0]))
+
+    if aug_type == 'edge':
+        # 两份独立的随机边增强
+        aug_adj1edge = aug_random_edge(adj, drop_percent=drop_percent)  # random drop edges
+        aug_adj2edge = aug_random_edge(adj, drop_percent=drop_percent)
+        aug_adj1edge = process.normalize_adj(aug_adj1edge + sp.eye(aug_adj1edge.shape[0]))
+        aug_adj2edge = process.normalize_adj(aug_adj2edge + sp.eye(aug_adj2edge.shape[0]))
+    elif aug_type == 'mask':
+        aug_adj1edge = adj.copy()
+        aug_adj2edge = adj.copy()
+    elif aug_type in {'node', 'subgraph'}:
+        raise NotImplementedError(
+            f"build_aug currently supports aug_type='edge' or 'mask'; got {aug_type}. "
+            "Node/subgraph augmentation needs a dedicated variable-size subgraph pipeline."
+        )
+    else:
+        raise ValueError(f'Unknown aug_type: {aug_type}')
 
     # 根据 sparse 标志把 scipy sparse 转 torch sparse 或 dense float tensor
     if sparse:
@@ -248,10 +258,16 @@ def build_aug(adj, feature, sparse, drop_percent):
         aug_adj1edge = torch.FloatTensor(aug_adj1edge.todense())
         aug_adj2edge = torch.FloatTensor(aug_adj2edge.todense())
 
-    # 生成特征打乱版本：通过打乱节点顺序构造负样本
+    # 生成特征视图：edge/cls 走原始特征；mask 走随机特征遮蔽
     nb_nodes = feature.shape[0]
     idx = np.random.permutation(nb_nodes)
     shuf_fts = feature[idx, :]
+    if aug_type == 'mask':
+        masked_fea_1 = aug_random_mask(feature.unsqueeze(0), drop_percent=drop_percent).squeeze(0)
+        masked_fea_2 = aug_random_mask(feature.unsqueeze(0), drop_percent=drop_percent).squeeze(0)
+    else:
+        masked_fea_1 = feature.detach()
+        masked_fea_2 = feature.detach()
 
     # 构造 DGI 常用的二分类标签：正样本 1，负样本 0
     lbl_1 = torch.ones(1, nb_nodes)
@@ -259,4 +275,4 @@ def build_aug(adj, feature, sparse, drop_percent):
     lbl = torch.cat((lbl_1, lbl_2), dim=1)  # shape: [1, 2N]
 
     # 返回 stacked 特征与 stacked 邻接，供上游一次性取多个视图/样本
-    return torch.stack([feature, shuf_fts, feature.detach(), feature.detach()]), torch.stack([adj, aug_adj1edge, aug_adj2edge]), lbl
+    return torch.stack([feature, shuf_fts, masked_fea_1, masked_fea_2]), torch.stack([adj, aug_adj1edge, aug_adj2edge]), lbl

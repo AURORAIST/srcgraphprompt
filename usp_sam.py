@@ -168,7 +168,7 @@ def ego_subgraph_mask_block(adj_dense, node_idx, k=2, include_self=True, max_nei
 
 
 def structural_role_features(adj, ego_mask=None):
-    """Temporary structural feature placeholder, not original SAMGPT structure token."""
+    """Temporary structural feature placeholder for structure-role alignment."""
     if adj.is_sparse:
         dense_adj = adj.to_dense()
     else:
@@ -468,7 +468,7 @@ class PromptWeightedSubgraphReadout(nn.Module):
 
 
 class StructuralRoleReadout(nn.Module):
-    """Temporary structural feature placeholder, not original SAMGPT structure token."""
+    """Temporary structural feature placeholder for structure-role alignment."""
 
     def __init__(self, hidden_dim, struct_dim=3):
         super().__init__()
@@ -859,10 +859,10 @@ class ClassPrototypeSubgraphClassifier(nn.Module):
             return self.eta * node_embeds + (1.0 - self.eta) * subgraph_embeds
         raise ValueError(f"Unknown query mode: {self.query}")
 
-    def build_prototypes(self, support_subgraph_embeds, support_labels):
+    def build_prototypes(self, support_embeds, support_labels):
         protos = []
         for cls in range(self.nb_classes):
-            cls_embeds = support_subgraph_embeds[support_labels == cls]
+            cls_embeds = support_embeds[support_labels == cls]
             if cls_embeds.numel() == 0:
                 raise ValueError(f"No support examples for class {cls}.")
             if self.prototype == "mean":
@@ -889,7 +889,8 @@ class ClassPrototypeSubgraphClassifier(nn.Module):
         if update_prototypes:
             if support_idx is None or support_labels is None:
                 raise ValueError("support_idx and support_labels are required when update_prototypes=True.")
-            self.build_prototypes(g[support_idx], support_labels)
+            support_repr = self.make_query(h[support_idx], g[support_idx])
+            self.build_prototypes(support_repr, support_labels)
         query = self.make_query(h[query_idx], g[query_idx])
         return cosine_logits(query, self.class_prototypes, self.temperature)
 
@@ -947,10 +948,11 @@ def evaluate_fewshot_prototype(
     prototype_type="mean",
     metric="cosine",
 ):
-    """Shared few-shot prototype evaluator for SAMGPT/USP sanity checks.
+    """Shared few-shot prototype evaluator for baseline/USP sanity checks.
 
-    SAMGPT can pass only node embeddings and use query_mode='node'. USP can pass
-    both node and subgraph embeddings and use node/subgraph/hybrid query modes.
+    The original SAMGPT baseline is represented here by the GRAPHCL/LP
+    implementations; USP is the unified subgraph prompting method under test.
+    This evaluator supports node, subgraph and hybrid query modes.
     """
     from sklearn.metrics import balanced_accuracy_score, f1_score
 
@@ -959,16 +961,19 @@ def evaluate_fewshot_prototype(
     labels = labels.long()
     support_labels = labels[support_idx].long()
     num_classes = int(labels.max().item() + 1)
-    prototypes = _build_prototypes(g[support_idx], support_labels, num_classes, prototype_type)
 
     if query_mode == "node":
+        support_repr = h[support_idx]
         query = h[query_idx]
     elif query_mode == "subgraph":
+        support_repr = g[support_idx]
         query = g[query_idx]
     elif query_mode == "hybrid":
+        support_repr = 0.5 * h[support_idx] + 0.5 * g[support_idx]
         query = 0.5 * h[query_idx] + 0.5 * g[query_idx]
     else:
         raise ValueError(f"Unknown query_mode: {query_mode}")
+    prototypes = _build_prototypes(support_repr, support_labels, num_classes, prototype_type)
 
     if metric != "cosine":
         raise ValueError("Only cosine metric is implemented for the shared evaluator.")
@@ -987,6 +992,6 @@ def evaluate_fewshot_prototype(
         "macro_f1": f1_score(label_np, pred_np, average="macro") * 100.0,
         "micro_f1": f1_score(label_np, pred_np, average="micro") * 100.0,
         "margin": similarity_margin(logits, query_labels).mean().item(),
-        "compactness": prototype_compactness(g[support_idx], support_labels, prototypes).item(),
+        "compactness": prototype_compactness(support_repr, support_labels, prototypes).item(),
         "separation": prototype_separation(prototypes).item(),
     }

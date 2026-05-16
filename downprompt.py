@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from models import MLP
 from layers import GCN, AvgReadout
 import torch_scatter
@@ -112,7 +111,7 @@ class downstreamprompt(nn.Module):
         # fea-only 消融：
         # 约定：ablation_choice 末尾 'fo' 表示只用 open fea；'fc' 表示只用 composed fea
         if self.ablation_choice[-2:] == 'fo':
-            seq_fea == open_seq_fea
+            seq_fea = open_seq_fea
         elif self.ablation_choice[-2:] == 'fc':
             seq_fea = composed_seq_fea
 
@@ -154,7 +153,7 @@ class downprompt(nn.Module):
     1) 通过 downstreamprompt 得到所有节点 embedding
     2) 选取 idx 对应的 embedding 作为当前 batch/训练集样本 rawret
     3) 训练阶段 (train=1)：按标签对 rawret 求每类均值（作为类原型 ave）
-    4) 计算 rawret 与 ave 的余弦相似度，作为 logits，并做 softmax
+    4) 计算 rawret 与 ave 的余弦相似度，作为 logits 交给 CrossEntropyLoss
 
     这里没有显式的线性分类层，属于 prototype-based 分类。
     """
@@ -197,43 +196,36 @@ class downprompt(nn.Module):
         print(message)
         logging.info(message)
 
-    def forward(self, features, adj, sparse, gcn, idx, labels=None, train=0, args=None, adj_for_subgraph=None, adj_for_subgraph_is_sparse=True):
-        # 生成全图 embedding，然后取出 idx 对应的样本
+    def make_query(
+        self,
+        features,
+        adj,
+        sparse,
+        gcn,
+        idx,
+        args=None,
+        adj_for_subgraph=None,
+        adj_for_subgraph_is_sparse=True,
+        return_stats=False,
+    ):
+        """Return node/subgraph/hybrid query representations after downstream prompts."""
         embeds = self.downstreamPrompt(features, gcn, adj, sparse).squeeze(0)
 
-        use_subgraph = (
-            args is not None
-            and getattr(args, 'downstream_task', 'node') == 'node'
-            and getattr(args, 'query_mode', 'node') == 'subgraph'
-        )
+        downstream_task = getattr(args, 'downstream_task', 'node') if args is not None else 'node'
+        query_mode = getattr(args, 'query_mode', 'node') if args is not None else 'node'
+        use_subgraph = downstream_task == 'node' and query_mode in {'subgraph', 'hybrid'}
 
-        if not use_subgraph:
-            self._emit_eval_log('[EVAL] downstream_task=node')
-            self._emit_eval_log('[EVAL] query_mode=node')
-            self._emit_eval_log('[EVAL] representation_source=node_embedding')
-            rawret = embeds[idx]
-            num = rawret.shape[0]
-            if train == 1:
-                self.ave = averageemb(labels=labels, rawret=rawret)
-            rawret = torch.cat((rawret, self.ave.to(rawret.device)), dim=0)
-            rawret = torch.cosine_similarity(rawret.unsqueeze(1), rawret.unsqueeze(0), dim=-1)
-            ret = rawret[:num, num:]
-            ret = F.softmax(ret, dim=1)
-            return ret
-
-        if adj_for_subgraph is None:
-            self._emit_eval_log('[EVAL] downstream_task=node')
-            self._emit_eval_log('[EVAL] query_mode=subgraph')
-            self._emit_eval_log('[EVAL] representation_source=node_embedding_fallback')
-            rawret = embeds[idx]
-            num = rawret.shape[0]
-            if train == 1:
-                self.ave = averageemb(labels=labels, rawret=rawret)
-            rawret = torch.cat((rawret, self.ave.to(rawret.device)), dim=0)
-            rawret = torch.cosine_similarity(rawret.unsqueeze(1), rawret.unsqueeze(0), dim=-1)
-            ret = rawret[:num, num:]
-            ret = F.softmax(ret, dim=1)
-            return ret
+        if not use_subgraph or adj_for_subgraph is None:
+            log_repr_source = 'node_embedding' if query_mode == 'node' or adj_for_subgraph is None else 'node_embedding_fallback'
+            query_repr = embeds[idx]
+            stats = {
+                'downstream_task': downstream_task,
+                'query_mode': query_mode,
+                'representation_source': log_repr_source,
+                'avg_subgraph_size': None,
+                'max_subgraph_size': None,
+            }
+            return (query_repr, stats) if return_stats else query_repr
 
         subgraph = process.build_subgraph(
             adj_for_subgraph,
@@ -246,6 +238,7 @@ class downprompt(nn.Module):
         sub_idx = subgraph['idx'].to(embeds.device)
         sub_batch = subgraph['batch'].to(embeds.device)
         sub_embeds = embeds[sub_idx]
+        node_query = embeds[idx]
 
         scores = torch.matmul(sub_embeds, self.readout_query.to(sub_embeds.device).unsqueeze(1)).squeeze(1)
         group_max = torch_scatter.scatter(scores, sub_batch, dim=0, reduce='max')
@@ -254,33 +247,65 @@ class downprompt(nn.Module):
         weights = normalized / (group_sum[sub_batch] + 1e-12)
         readout = torch_scatter.scatter(sub_embeds * weights.unsqueeze(1), sub_batch, dim=0, reduce='sum')
 
+        if query_mode == 'subgraph':
+            query_repr = readout
+            log_repr_source = 'subgraph_readout'
+        elif query_mode == 'hybrid':
+            query_repr = 0.5 * node_query + 0.5 * readout
+            log_repr_source = 'hybrid(node+subgraph)'
+        else:
+            query_repr = node_query
+            log_repr_source = 'node_embedding'
+
         sizes = torch_scatter.scatter(torch.ones_like(sub_batch, dtype=torch.float), sub_batch, dim=0, reduce='sum')
         avg_size = float(sizes.float().mean().item()) if sizes.numel() else 0.0
         max_size = int(sizes.max().item()) if sizes.numel() else 0
+        stats = {
+            'downstream_task': downstream_task,
+            'query_mode': query_mode,
+            'representation_source': log_repr_source,
+            'avg_subgraph_size': avg_size,
+            'max_subgraph_size': max_size,
+        }
+        return (query_repr, stats) if return_stats else query_repr
+
+    def forward(self, features, adj, sparse, gcn, idx, labels=None, train=0, args=None, adj_for_subgraph=None, adj_for_subgraph_is_sparse=True):
+        query_repr, stats = self.make_query(
+            features,
+            adj,
+            sparse,
+            gcn,
+            idx,
+            args=args,
+            adj_for_subgraph=adj_for_subgraph,
+            adj_for_subgraph_is_sparse=adj_for_subgraph_is_sparse,
+            return_stats=True,
+        )
 
         if train == 1:
-            self.ave = averageemb(labels=labels, rawret=readout)
+            self.ave = averageemb(labels=labels, rawret=query_repr)
 
         if not hasattr(self, '_printed_eval_logs'):
             self._printed_eval_logs = {'train': False, 'test': False}
         phase = 'train' if train == 1 else 'test'
         if not self._printed_eval_logs[phase]:
-            self._emit_eval_log('[EVAL] downstream_task=node')
-            self._emit_eval_log('[EVAL] query_mode=subgraph')
-            self._emit_eval_log('[EVAL] representation_source=subgraph_readout')
+            self._emit_eval_log(f"[EVAL] downstream_task={stats['downstream_task']}")
+            self._emit_eval_log(f"[EVAL] query_mode={stats['query_mode']}")
+            self._emit_eval_log(f"[EVAL] representation_source={stats['representation_source']}")
             self._emit_eval_log(f"[EVAL] max_neighbors_per_node={getattr(args, 'max_neighbors', None)}")
+            avg_size = stats['avg_subgraph_size']
+            max_size = stats['max_subgraph_size']
             self._emit_eval_log(f'[EVAL] avg_support_subgraph_size={avg_size}' if train == 1 else '[EVAL] avg_support_subgraph_size=N/A')
             self._emit_eval_log(f'[EVAL] avg_query_subgraph_size={avg_size}' if train == 0 else '[EVAL] avg_query_subgraph_size=N/A')
             self._emit_eval_log(f'[EVAL] max_subgraph_size_effective={max_size}')
-            self._emit_eval_log(f'[EVAL] support_repr_shape={tuple(readout.shape)}' if train == 1 else '[EVAL] support_repr_shape=N/A')
-            self._emit_eval_log(f'[EVAL] query_repr_shape={tuple(readout.shape)}' if train == 0 else '[EVAL] query_repr_shape=N/A')
+            self._emit_eval_log(f'[EVAL] support_repr_shape={tuple(query_repr.shape)}' if train == 1 else '[EVAL] support_repr_shape=N/A')
+            self._emit_eval_log(f'[EVAL] query_repr_shape={tuple(query_repr.shape)}' if train == 0 else '[EVAL] query_repr_shape=N/A')
             self._printed_eval_logs[phase] = True
 
-        num = readout.shape[0]
-        rawret = torch.cat((readout, self.ave.to(readout.device)), dim=0)
+        num = query_repr.shape[0]
+        rawret = torch.cat((query_repr, self.ave.to(query_repr.device)), dim=0)
         rawret = torch.cosine_similarity(rawret.unsqueeze(1), rawret.unsqueeze(0), dim=-1)
         ret = rawret[:num, num:]
-        ret = F.softmax(ret, dim=1)
         return ret
 
     def weights_init(self, m):
@@ -346,10 +371,9 @@ class downprompt_graph(nn.Module):
             self.ave = averageemb(labels=labels, rawret=rawret)
 
         # cosine similarity to prototypes
-        rawret = torch.cat((rawret, self.ave), dim=0)
+        rawret = torch.cat((rawret, self.ave.to(rawret.device)), dim=0)
         rawret = torch.cosine_similarity(rawret.unsqueeze(1), rawret.unsqueeze(0), dim=-1)
         ret = rawret[:num, num:]
-        ret = F.softmax(ret, dim=1)
 
         return ret
 

@@ -45,9 +45,9 @@ class GcnLayers(torch.nn.Module):
             # print("i",i)
             input=(graph_output,adj)
             if i:
-                graph_output = self.convs[i](input) + graph_output
+                graph_output = self.convs[i](input, sparse=sparse) + graph_output
             else:
-                graph_output = self.convs[i](input)
+                graph_output = self.convs[i](input, sparse=sparse)
 
             if prompt_layers:
                 graph_output = prompt_layers[i](graph_output)

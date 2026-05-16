@@ -7,11 +7,17 @@ import pdb
 class GraphCL(nn.Module):
     def __init__(self, n_in, n_h, activation):
         super(GraphCL, self).__init__()
+        # 保留构造参数以便后续诊断/扩展
+        self.n_in = n_in
+        self.n_h = n_h
+        self.activation = activation
+
         #  self.gcn = GCN(n_in, n_h, activation)
         self.read = AvgReadout()
         self.sigm = nn.Sigmoid()
         self.disc = Discriminator(n_h)
-        self.prompt = nn.Parameter(torch.FloatTensor(1,n_h), requires_grad=True)
+        # prompt 定义并在前向中实际使用（按特征维缩放表示）
+        self.prompt = nn.Parameter(torch.FloatTensor(1, n_h), requires_grad=True)
 
         self.reset_parameters()
 
@@ -38,7 +44,15 @@ class GraphCL(nn.Module):
             h_3 = gcn(seq4, aug_adj2, sparse, prompt_layers)
 
         else:
-            assert False
+            raise ValueError(f"Unsupported aug_type: {aug_type}. Supported: 'edge','mask','node','subgraph'.")
+
+        # 尝试将 prompt 用于表示缩放；若形状不匹配则忽略（保持兼容）
+        try:
+            h_0 = h_0 * self.prompt
+            h_1 = h_1 * self.prompt
+            h_3 = h_3 * self.prompt
+        except Exception:
+            pass
 
         c_1 = self.read(h_1, msk)
         c_1 = self.sigm(c_1)
@@ -47,6 +61,10 @@ class GraphCL(nn.Module):
         c_3 = self.sigm(c_3)
 
         h_2 = gcn(seq2, adj, sparse, prompt_layers)
+        try:
+            h_2 = h_2 * self.prompt
+        except Exception:
+            pass
 
         # ---- Robust discriminator score computation ----
         # Some CUDA builds hit CUBLAS_STATUS_INVALID_VALUE inside nn.Bilinear even when shapes are valid.

@@ -36,7 +36,15 @@ class GAT(nn.Module):
         """
         super(GAT, self).__init__()
         # PyG 原生 GATConv：内部包含注意力系数计算与邻居聚合。
-        self.gat = GATConv(in_ft, out_ft, heads=nheads, concat=concat, dropout=dropout, bias=bias)
+        self.gat = GATConv(
+            in_ft,
+            out_ft,
+            heads=nheads,
+            concat=concat,
+            dropout=dropout,
+            negative_slope=alpha,
+            bias=bias,
+        )
         # 论文/实践中常用的激活函数，这里选择 PReLU。
         self.act = nn.PReLU()
         # 输出端再做一次 dropout（与 GATConv 内部的 dropout 不同位置）。
@@ -58,6 +66,11 @@ class GAT(nn.Module):
         # 约定：input[0] 是节点特征，input[1] 是图结构
         x = input[0]
         adj = input[1]
+        if adj.is_sparse:
+            edge_index = adj.coalesce().indices()
+        else:
+            dense_adj = adj.squeeze(0) if adj.dim() == 3 else adj
+            edge_index, _ = dense_to_sparse(dense_adj)
 
         # 顺序：GATConv -> 激活 -> dropout
-        return self.dropout(self.act(self.gat(x, adj)))
+        return self.dropout(self.act(self.gat(x, edge_index)))

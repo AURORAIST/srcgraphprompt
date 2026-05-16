@@ -6,6 +6,11 @@ from layers import GCN, AvgReadout, Discriminator
 class DGI(nn.Module):
     def __init__(self, n_in, n_h, activation):
         super(DGI, self).__init__()
+        # 保留传入的参数以避免静默丢弃（方便诊断与扩展）
+        self.n_in = n_in
+        self.n_h = n_h
+        self.activation = activation
+
         # self.gcn = GCN(n_in, n_h, activation)
         self.read = AvgReadout()
 

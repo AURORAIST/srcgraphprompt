@@ -135,6 +135,7 @@ class PrePrompt(nn.Module):
         msk=None,
         samp_bias1=None,
         samp_bias2=None,
+        aug_type='edge',
     ):
         """计算 GRAPHCL 预训练 logits（逐数据集 yield）。
 
@@ -163,7 +164,7 @@ class PrePrompt(nn.Module):
                     msk,
                     samp_bias1,
                     samp_bias2,
-                    'edge',
+                    aug_type,
                 )
             else:
                 # 对每个视图都应用 feature prompt
@@ -181,7 +182,7 @@ class PrePrompt(nn.Module):
                     msk,
                     samp_bias1,
                     samp_bias2,
-                    aug_type='edge',
+                    aug_type=aug_type,
                 )
 
                 # 结构 prompt：不改输入 seq，但把 prompt 列表传给 gcn
@@ -198,7 +199,7 @@ class PrePrompt(nn.Module):
                     msk,
                     samp_bias1,
                     samp_bias2,
-                    'edge',
+                    aug_type,
                     str_layers,
                 )
 
@@ -221,7 +222,7 @@ class PrePrompt(nn.Module):
         combines = [self.combine]
         return fea_pretext_weights, str_pretext_weights, combines
 
-    def forward(self, seq_list, adj_list, sparse, msk, samp_bias1, samp_bias2, lbl, samples=None):
+    def forward(self, seq_list, adj_list, sparse, msk, samp_bias1, samp_bias2, lbl, samples=None, aug_type='edge'):
         """预训练 forward：根据是否提供 samples 来区分 GRAPHCL 与 LP。
 
         Args:
@@ -243,6 +244,7 @@ class PrePrompt(nn.Module):
                     msk,
                     samp_bias1,
                     samp_bias2,
+                    aug_type=aug_type,
                 )
             )
             for i in range(len(logits)):

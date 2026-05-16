@@ -83,11 +83,10 @@ def create_folders(base_path, dataset_name, num_shots=10, num_samples=100):
 
     目录命名：{shot}-shot_{dataset}/{i}/
 
-    注意：这里 i 从 1..num_samples，但后续保存时 enumerate(samples) 是从 0 开始，
-    因此会多出一个未被使用的文件夹（以及遗漏最后一个），不过不影响读取（只要按实际保存路径读取）。
+    注意：这里 i 与后续保存时的 enumerate(samples) 保持一致，都是从 0 开始。
     """
     for shot in range(1, num_shots + 1):
-        for i in range(1, num_samples + 1):
+        for i in range(num_samples):
             os.makedirs(os.path.join(base_path, f'{shot}-shot_{dataset_name.lower()}', str(i)), exist_ok=True)
 
 
