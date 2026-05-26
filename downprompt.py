@@ -251,8 +251,9 @@ class downprompt(nn.Module):
             query_repr = readout
             log_repr_source = 'subgraph_readout'
         elif query_mode == 'hybrid':
-            query_repr = 0.5 * node_query + 0.5 * readout
-            log_repr_source = 'hybrid(node+subgraph)'
+            eta = min(max(float(getattr(args, 'hybrid_eta', 0.2)), 0.0), 1.0)
+            query_repr = (1.0 - eta) * node_query + eta * readout
+            log_repr_source = f'hybrid(node+{eta:.2f}*subgraph)'
         else:
             query_repr = node_query
             log_repr_source = 'node_embedding'
