@@ -73,7 +73,44 @@ def sampled_info_nce(anchor, positive, negative, temperature=0.2):
     return F.cross_entropy(logits, labels), logits
 
 
-def sampled_info_nce_indexed(anchor, positive, bank, neg_idx, temperature=0.2, chunk_size=512):
+def _negative_reliability_weights(
+    neg_logits,
+    mode="none",
+    beta=5.0,
+    min_weight=0.05,
+):
+    """Estimate true-negative weights from cosine similarities.
+
+    High anchor-negative similarity is treated as a possible false negative and
+    receives a smaller denominator weight. The weights are detached so the model
+    cannot optimize the reliability estimator itself.
+    """
+    if mode in {None, "none"}:
+        return None
+    if mode != "cosine":
+        raise ValueError(f"Unknown neg_reliability_mode: {mode}")
+    min_weight = float(min(max(min_weight, 0.0), 1.0))
+    beta = float(beta)
+    with torch.no_grad():
+        rho = torch.sigmoid(-beta * neg_logits)
+        # psi is the denominator weight used by the reliability-corrected
+        # contrastive loss. A small floor keeps every sampled negative present.
+        psi = min_weight + (1.0 - min_weight) * rho
+    return psi
+
+
+def sampled_info_nce_indexed(
+    anchor,
+    positive,
+    bank,
+    neg_idx,
+    temperature=0.2,
+    chunk_size=512,
+    neg_chunk_size=8,
+    neg_reliability_mode="none",
+    neg_reliability_beta=5.0,
+    neg_reliability_min_weight=0.05,
+):
     """InfoNCE with negative indices to avoid materializing N x K x F tensors."""
     anchor = F.normalize(anchor, p=2, dim=-1)
     positive = F.normalize(positive, p=2, dim=-1)
@@ -84,12 +121,38 @@ def sampled_info_nce_indexed(anchor, positive, bank, neg_idx, temperature=0.2, c
         end = min(start + chunk_size, anchor.size(0))
         anchor_block = anchor[start:end]
         positive_block = positive[start:end]
-        neg_block = bank[neg_idx[start:end]]
+        neg_idx_block = neg_idx[start:end]
         pos_logits = torch.sum(anchor_block * positive_block, dim=-1, keepdim=True)
-        neg_logits = torch.sum(anchor_block.unsqueeze(1) * neg_block, dim=-1)
-        logits = torch.cat([pos_logits, neg_logits], dim=1) / temperature
-        labels = torch.zeros(logits.size(0), dtype=torch.long, device=logits.device)
-        loss = F.cross_entropy(logits, labels)
+        pos_scaled = pos_logits.squeeze(1) / temperature
+
+        # Stream negative logits in smaller chunks to reduce peak GPU memory.
+        k_total = int(neg_idx_block.size(1))
+        neg_chunk_size_eff = max(1, min(int(neg_chunk_size), k_total))
+        neg_logsumexp = None
+        for neg_start in range(0, k_total, neg_chunk_size_eff):
+            neg_end = min(neg_start + neg_chunk_size_eff, k_total)
+            neg_part = bank[neg_idx_block[:, neg_start:neg_end]]
+            neg_logits_part = torch.sum(anchor_block.unsqueeze(1) * neg_part, dim=-1)
+
+            neg_weights_part = _negative_reliability_weights(
+                neg_logits_part,
+                mode=neg_reliability_mode,
+                beta=neg_reliability_beta,
+                min_weight=neg_reliability_min_weight,
+            )
+            if neg_weights_part is None:
+                part_term = neg_logits_part / temperature
+            else:
+                part_term = (neg_logits_part / temperature) + torch.log(neg_weights_part.clamp_min(1e-8))
+
+            part_lse = torch.logsumexp(part_term, dim=1)
+            neg_logsumexp = part_lse if neg_logsumexp is None else torch.logaddexp(neg_logsumexp, part_lse)
+
+        if neg_logsumexp is None:
+            loss = anchor_block.new_tensor(0.0)
+        else:
+            log_den = torch.logaddexp(pos_scaled, neg_logsumexp)
+            loss = (log_den - pos_scaled).mean()
         total_loss = total_loss + loss * (end - start)
         total_count += end - start
     return total_loss / max(1, total_count), torch.empty(0, device=anchor.device)
@@ -247,6 +310,85 @@ def _mask_to_csr(mask: torch.Tensor):
     return {"ego_indices": cols.to(torch.long), "ego_indptr": indptr}
 
 
+def _csr_row_ids(indptr, device):
+    counts = (indptr[1:] - indptr[:-1]).to(device=device, dtype=torch.long)
+    return torch.repeat_interleave(torch.arange(counts.numel(), device=device), counts), counts
+
+
+def _csr_mean_readout(h, indices, indptr, entry_chunk_size=32_768):
+    indices = indices.to(device=h.device, dtype=torch.long)
+    indptr = indptr.to(device=h.device, dtype=torch.long)
+    B = indptr.numel() - 1
+    out = h.new_zeros((B, h.size(1)))
+    if indices.numel() == 0:
+        return out
+    row_ids, counts = _csr_row_ids(indptr, h.device)
+    for start in range(0, indices.numel(), entry_chunk_size):
+        end = min(start + entry_chunk_size, indices.numel())
+        out.index_add_(0, row_ids[start:end], h[indices[start:end]])
+    return out / counts.clamp_min(1).to(dtype=h.dtype).unsqueeze(-1)
+
+
+def _csr_weighted_softmax_readout(h, indices, indptr, scores_full, entry_chunk_size=32_768):
+    indices = indices.to(device=h.device, dtype=torch.long)
+    indptr = indptr.to(device=h.device, dtype=torch.long)
+    scores = scores_full[indices]
+    return _csr_weighted_softmax_readout_from_entry_scores(
+        h,
+        indices,
+        indptr,
+        scores,
+        entry_chunk_size=entry_chunk_size,
+    )
+
+
+def _csr_weighted_softmax_readout_from_entry_scores(h, indices, indptr, scores, entry_chunk_size=32_768):
+    indices = indices.to(device=h.device, dtype=torch.long)
+    indptr = indptr.to(device=h.device, dtype=torch.long)
+    scores = scores.to(device=h.device)
+    B = indptr.numel() - 1
+    out = h.new_zeros((B, h.size(1)))
+    if indices.numel() == 0:
+        return out
+    row_ids, _ = _csr_row_ids(indptr, h.device)
+    max_per_row = scores.new_full((B,), torch.finfo(scores.dtype).min)
+    max_per_row.scatter_reduce_(0, row_ids, scores, reduce="amax", include_self=True)
+    weights = torch.exp(scores - max_per_row[row_ids])
+    denom = scores.new_zeros((B,))
+    denom.index_add_(0, row_ids, weights)
+    weights = weights / denom[row_ids].clamp_min(torch.finfo(weights.dtype).eps)
+    for start in range(0, indices.numel(), entry_chunk_size):
+        end = min(start + entry_chunk_size, indices.numel())
+        out.index_add_(
+            0,
+            row_ids[start:end],
+            h[indices[start:end]] * weights[start:end].unsqueeze(-1),
+        )
+    return out
+
+
+def _chunked_attention_scores(h, proj, score, node_chunk_size=512):
+    parts = []
+    for start in range(0, h.size(0), node_chunk_size):
+        end = min(start + node_chunk_size, h.size(0))
+        parts.append(score(torch.tanh(proj(h[start:end]))).squeeze(-1))
+    return torch.cat(parts, dim=0)
+
+
+def _chunked_indexed_attention_entry_scores(h, indices, proj, score, node_chunk_size=512):
+    indices = indices.to(device=h.device, dtype=torch.long)
+    if indices.numel() == 0:
+        return h.new_empty((0,))
+    unique_idx, inverse = torch.unique(indices, sorted=False, return_inverse=True)
+    parts = []
+    for start in range(0, unique_idx.numel(), node_chunk_size):
+        end = min(start + node_chunk_size, unique_idx.numel())
+        node_block = h[unique_idx[start:end]]
+        parts.append(score(torch.tanh(proj(node_block))).squeeze(-1))
+    unique_scores = torch.cat(parts, dim=0)
+    return unique_scores[inverse]
+
+
 def _sample_with_replacement(candidates, count, device):
     if candidates.numel() == 0:
         return torch.empty(0, dtype=torch.long, device=device)
@@ -255,18 +397,80 @@ def _sample_with_replacement(candidates, count, device):
 
 
 def random_negative_indices(num_nodes, num_negatives, device):
-    rows = []
-    all_idx = torch.arange(num_nodes, device=device)
-    for i in range(num_nodes):
-        candidates = all_idx[all_idx != i]
-        rows.append(_sample_with_replacement(candidates, num_negatives, device))
-    return torch.stack(rows, dim=0), {
+    if num_nodes <= 1:
+        neg_idx = torch.empty((num_nodes, 0), dtype=torch.long, device=device)
+    else:
+        draw = torch.randint(0, num_nodes - 1, (num_nodes, num_negatives), device=device)
+        rows = torch.arange(num_nodes, device=device).unsqueeze(1)
+        neg_idx = draw + (draw >= rows).to(draw.dtype)
+    return neg_idx, {
         "num_intra_neg": None,
         "num_inter_neg": None,
-        "num_negatives_effective": num_negatives,
+        "num_negatives_effective": neg_idx.size(1),
         "intra_neg_ratio_effective": None,
         "negative_fallback_reason": None,
     }
+
+
+def _domain_balanced_negative_indices_self_fast(
+    domain_ids,
+    domains,
+    all_idx,
+    num_negatives,
+    num_intra,
+    num_inter,
+):
+    device = domain_ids.device
+    num_nodes = domain_ids.numel()
+    rows_out = torch.empty((num_nodes, num_negatives), dtype=torch.long, device=device)
+    fallback_reasons = set()
+    domain_nodes = [all_idx[domain_ids == domain] for domain in domains]
+
+    for domain_pos, candidates in enumerate(domain_nodes):
+        row_count = int(candidates.numel())
+        if row_count == 0:
+            continue
+        parts = []
+        if num_intra > 0:
+            if row_count > 1:
+                draw = torch.randint(0, row_count - 1, (row_count, num_intra), device=device)
+                row_pos = torch.arange(row_count, device=device).unsqueeze(1)
+                mapped = draw + (draw >= row_pos).to(draw.dtype)
+                parts.append(candidates[mapped])
+                if row_count - 1 < num_intra:
+                    fallback_reasons.add("insufficient_intra_domain_nodes")
+            else:
+                fallback_reasons.add("insufficient_intra_domain_nodes")
+
+        other_domain_positions = [pos for pos in range(len(domain_nodes)) if pos != domain_pos]
+        if num_inter > 0 and other_domain_positions:
+            base = num_inter // len(other_domain_positions)
+            rem = num_inter % len(other_domain_positions)
+            for take_pos, other_pos in enumerate(other_domain_positions):
+                take = base + (1 if take_pos < rem else 0)
+                if take <= 0:
+                    continue
+                other_candidates = domain_nodes[other_pos]
+                if other_candidates.numel() < take:
+                    fallback_reasons.add("insufficient_inter_domain_nodes")
+                draw = torch.randint(0, other_candidates.numel(), (row_count, take), device=device)
+                parts.append(other_candidates[draw])
+        elif num_inter > 0:
+            fallback_reasons.add("insufficient_inter_domain_nodes")
+
+        if parts:
+            neg = torch.cat(parts, dim=1)
+        else:
+            neg = torch.empty((row_count, 0), dtype=torch.long, device=device)
+        if neg.size(1) < num_negatives:
+            fallback, _ = random_negative_indices(num_nodes, num_negatives - neg.size(1), device)
+            neg = torch.cat([neg, fallback[candidates]], dim=1)
+            fallback_reasons.add("fallback_to_available_nodes")
+        rows_out[candidates] = neg[:, :num_negatives]
+
+    if num_nodes <= num_negatives:
+        fallback_reasons.add("batch_too_small")
+    return rows_out, fallback_reasons
 
 
 def domain_balanced_negative_indices(
@@ -287,6 +491,25 @@ def domain_balanced_negative_indices(
     fallback_reasons = set()
     ego_enabled = ego_exclusion_rows is not None
     ego_sizes = []
+    if exclude_scope in {"self", "none"} and exclude_mask is None and ego_exclusion_rows is None:
+        neg_idx, fallback_reasons = _domain_balanced_negative_indices_self_fast(
+            domain_ids,
+            domains,
+            all_idx,
+            num_negatives,
+            num_intra,
+            num_inter,
+        )
+        return neg_idx, {
+            "num_intra_neg": num_intra,
+            "num_inter_neg": num_inter,
+            "num_negatives_effective": neg_idx.size(1),
+            "intra_neg_ratio_effective": num_intra / max(1, num_negatives),
+            "negative_fallback_reason": "|".join(sorted(fallback_reasons)) if fallback_reasons else None,
+            "fallback_reason": "|".join(sorted(fallback_reasons)) if fallback_reasons else None,
+            "ego_exclusion_enabled": False,
+            "avg_excluded_ego_size": None,
+        }
     if ego_enabled:
         if len(ego_exclusion_rows) != num_nodes:
             raise ValueError(
@@ -380,6 +603,8 @@ class MeanSubgraphReadout(nn.Module):
         if isinstance(subgraph_mask, dict):
             indices = subgraph_mask.get("ego_indices")
             indptr = subgraph_mask.get("ego_indptr")
+            indices = indices.to(device=h.device, dtype=torch.long)
+            indptr = indptr.to(device=h.device, dtype=torch.long)
             B = indptr.numel() - 1
             out = h.new_zeros((B, h.size(1)))
             for r in range(B):
@@ -407,6 +632,8 @@ class AttentionSubgraphReadout(nn.Module):
         if isinstance(subgraph_mask, dict):
             indices = subgraph_mask.get("ego_indices")
             indptr = subgraph_mask.get("ego_indptr")
+            indices = indices.to(device=h.device, dtype=torch.long)
+            indptr = indptr.to(device=h.device, dtype=torch.long)
             B = indptr.numel() - 1
             out = h.new_zeros((B, h.size(1)))
             scores_full = self.score(torch.tanh(self.proj(h))).squeeze(-1)
@@ -418,7 +645,7 @@ class AttentionSubgraphReadout(nn.Module):
                 idx = indices[s:e]
                 sc = scores_full[idx]
                 w = torch.softmax(sc, dim=0)
-                out[r] = (w.unsqueeze(-1) * h[idx]).sum(dim=0)
+                out[r] = torch.matmul(w, h[idx])
             return out
         scores = self.score(torch.tanh(self.proj(h))).squeeze(-1)
         scores = scores.unsqueeze(0).expand(subgraph_mask.size(0), -1)
@@ -444,6 +671,8 @@ class PromptWeightedSubgraphReadout(nn.Module):
         if isinstance(subgraph_mask, dict):
             indices = subgraph_mask.get("ego_indices")
             indptr = subgraph_mask.get("ego_indptr")
+            indices = indices.to(device=h.device, dtype=torch.long)
+            indptr = indptr.to(device=h.device, dtype=torch.long)
             B = indptr.numel() - 1
             out = h.new_zeros((B, h.size(1)))
             scores_full = (h * self.prompt * self.weight).sum(dim=-1)
@@ -455,7 +684,7 @@ class PromptWeightedSubgraphReadout(nn.Module):
                 idx = indices[s:e]
                 sc = scores_full[idx]
                 w = torch.softmax(sc, dim=0)
-                out[r] = (w.unsqueeze(-1) * h[idx]).sum(dim=0)
+                out[r] = torch.matmul(w, h[idx])
             return out
         scores = (h * self.prompt * self.weight).sum(dim=-1)
         scores = scores.unsqueeze(0).expand(subgraph_mask.size(0), -1)
@@ -527,6 +756,9 @@ class USPPretrainingHead(nn.Module):
         ss_loss_mode="full",
         ss_num_negatives=256,
         aug_mask_policy="original_anchor",
+        neg_reliability_mode="none",
+        neg_reliability_beta=5.0,
+        neg_reliability_min_weight=0.05,
     ):
         super().__init__()
         self.k = k
@@ -541,6 +773,9 @@ class USPPretrainingHead(nn.Module):
         self.ss_loss_mode = ss_loss_mode
         self.ss_num_negatives = ss_num_negatives
         self.aug_mask_policy = aug_mask_policy
+        self.neg_reliability_mode = neg_reliability_mode
+        self.neg_reliability_beta = neg_reliability_beta
+        self.neg_reliability_min_weight = neg_reliability_min_weight
         self.readout = build_subgraph_readout(readout, hidden_dim, align_type=align_type)
 
     def encode(self, gcn, features, adj, sparse=True, prompt_layers=None):
@@ -793,6 +1028,9 @@ class USPPretrainingHead(nn.Module):
                 g2,
                 ss_neg_idx,
                 temperature=self.temperature,
+                neg_reliability_mode=self.neg_reliability_mode,
+                neg_reliability_beta=self.neg_reliability_beta,
+                neg_reliability_min_weight=self.neg_reliability_min_weight,
             )
         elif self.ss_loss_mode == "full":
             loss_ss, logits_ss = info_nce(g1, g2, self.temperature)

@@ -516,6 +516,7 @@ def _usp_train_downstream_classifier(
     log_interval=10,
     eval_idx=None,
     eval_labels=None,
+    quiet=False,
 ):
     class_counts = torch.bincount(support_labels.long(), minlength=classifier.nb_classes)
     attention_degenerate = classifier.prototype == 'attention' and bool((class_counts <= 1).all().item())
@@ -531,8 +532,9 @@ def _usp_train_downstream_classifier(
                 preds = torch.argmax(logits, dim=1)
                 eval_acc = (preds == eval_labels).float().mean().item() * 100.0
             msg += f' eval_acc={eval_acc:.2f}'
-        print(msg)
-        logging.info(msg)
+        if not quiet:
+            print(msg)
+            logging.info(msg)
         return {
             'loss_history': [0.0],
             'best_eval_acc': eval_acc if eval_idx is not None and eval_labels is not None else None,
@@ -547,8 +549,9 @@ def _usp_train_downstream_classifier(
                 preds = torch.argmax(logits, dim=1)
                 eval_acc = (preds == eval_labels).float().mean().item() * 100.0
             msg += f' eval_acc={eval_acc:.2f}'
-        print(msg)
-        logging.info(msg)
+        if not quiet:
+            print(msg)
+            logging.info(msg)
         return {
             'loss_history': [0.0],
             'best_eval_acc': eval_acc if eval_idx is not None and eval_labels is not None else None,
@@ -586,8 +589,9 @@ def _usp_train_downstream_classifier(
                         best_eval_acc = eval_acc
                         best_eval_epoch = epoch + 1
                     msg += f' eval_acc={eval_acc:.2f} best_eval_acc={best_eval_acc:.2f}@{best_eval_epoch}'
-            print(msg)
-            logging.info(msg)
+            if not quiet:
+                print(msg)
+                logging.info(msg)
     return {
         'loss_history': loss_history,
         'best_eval_acc': best_eval_acc,
